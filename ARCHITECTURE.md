@@ -2,9 +2,11 @@
 
 ## Platform Overview
 
-`gar-cleanup` is a Go binary that manages the lifecycle of container images stored in **Google Artifact Registry (GAR)**. It replaces the deprecated `gcr.io`-based shell script with a production-grade, policy-driven tool designed to run as a scheduled **Cloud Run Job**.
+`gar-cleanup` is a Go binary that manages the lifecycle of container images stored in **Google Artifact Registry (GAR)**. It is a policy-driven tool designed to run as a scheduled **Cloud Run Job**.
 
-The system provides:
+> This document describes the target design. The Artifact Registry client, Kubernetes guard and BigQuery writer are still stubs, so the current version deletes nothing. See the delivery plan below.
+
+The system is designed to provide:
 - **Policy-as-code** image retention rules (YAML, reviewed via PR)
 - **Kubernetes guard** to prevent deletion of images actively in use by workloads
 - **BigQuery audit trail** for cost attribution and compliance
@@ -63,7 +65,6 @@ terraform/
   outputs.tf          ← Output values
 
 policy.yaml           ← Default policy (dry_run: true, keep: 10, max_age: 30d)
-gcr-cleanup.sh        ← Deprecated legacy shell script (replaced by this tool)
 ```
 
 ---
@@ -71,7 +72,7 @@ gcr-cleanup.sh        ← Deprecated legacy shell script (replaced by this tool)
 ## Key Architectural Decisions
 
 ### 1. Dry-run by default
-The policy file defaults to `dry_run: true`. Live deletions require an explicit `--live` flag **and** `dry_run: false` in the policy. This two-factor confirmation prevents accidental deletion.
+The policy file defaults to `dry_run: true`. The intended design is that live deletions need an explicit `--live` flag **and** `dry_run: false` in the policy. Today only `--live` is checked; the policy setting must be enforced before the real registry client is added.
 
 ### 2. Policy-as-code
 `policy.yaml` is committed to the repository and changes go through pull request review. The policy is mounted into the Cloud Run Job at runtime (via Secret Manager volume in production).
