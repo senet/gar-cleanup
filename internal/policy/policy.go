@@ -2,9 +2,13 @@
 package policy
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -12,7 +16,8 @@ import (
 
 // Policy defines the retention rules for a registry repository.
 type Policy struct {
-	// KeepCount is the minimum number of most-recent images to retain per repo.
+	// KeepCount is the number of most-recent tagged images to retain for each
+	// image name. Untagged images are counted separately.
 	KeepCount int `yaml:"keep"`
 	// MaxAge is the maximum age of images to retain (e.g. "30d", "720h").
 	MaxAge string `yaml:"max_age"`
@@ -21,6 +26,7 @@ type Policy struct {
 	// DeleteUntagged removes digests with no tags immediately when true.
 	DeleteUntagged bool `yaml:"delete_untagged"`
 	// DryRun forces dry-run mode regardless of CLI flag (policy-level override).
+	// It is true unless the policy file sets it to false.
 	DryRun bool `yaml:"dry_run"`
 
 	// compiled regexes, populated by Validate.
@@ -55,8 +61,14 @@ func LoadFile(path string) (*Policy, error) {
 		return nil, fmt.Errorf("reading policy file %q: %w", path, err)
 	}
 
-	var p Policy
-	if err := yaml.Unmarshal(data, &p); err != nil {
+	// Reject unknown keys: a misspelled protect_tags or keep would otherwise be
+	// ignored, and the images it was meant to keep would be deleted.
+	p := Policy{DryRun: true}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&p); errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("policy file %q is empty", path)
+	} else if err != nil {
 		return nil, fmt.Errorf("parsing policy file %q: %w", path, err)
 	}
 
@@ -69,6 +81,11 @@ func LoadFile(path string) (*Policy, error) {
 
 // Validate compiles regexes and parses durations.
 func (p *Policy) Validate() error {
+	if p.KeepCount < 0 {
+		return fmt.Errorf("keep must not be negative, got %d", p.KeepCount)
+	}
+
+	p.protectRegexps = nil
 	for _, pat := range p.ProtectTags {
 		re, err := regexp.Compile(pat)
 		if err != nil {
@@ -81,6 +98,9 @@ func (p *Policy) Validate() error {
 		d, err := parseDuration(p.MaxAge)
 		if err != nil {
 			return fmt.Errorf("invalid max_age %q: %w", p.MaxAge, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("max_age must be positive, got %q (leave it out to never delete by age)", p.MaxAge)
 		}
 		p.maxAgeDuration = d
 	}
@@ -107,8 +127,8 @@ func (p *Policy) MaxAgeDuration() time.Duration {
 func parseDuration(s string) (time.Duration, error) {
 	// handle Nd shorthand (e.g. "30d")
 	if len(s) > 1 && s[len(s)-1] == 'd' {
-		var days float64
-		if _, err := fmt.Sscanf(s[:len(s)-1], "%f", &days); err != nil {
+		days, err := strconv.ParseFloat(s[:len(s)-1], 64)
+		if err != nil {
 			return 0, fmt.Errorf("cannot parse days from %q", s)
 		}
 		return time.Duration(days * 24 * float64(time.Hour)), nil

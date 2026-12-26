@@ -3,6 +3,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -33,8 +34,14 @@ type Engine struct {
 }
 
 // New creates an Engine. In production the registry client is a GARClient;
-// in tests a FakeClient can be injected via the options below.
+// in tests a FakeClient can be injected via the options below. The run is live
+// only if both cfg and the policy allow it.
 func New(cfg Config, pol *policy.Policy, opts ...Option) (*Engine, error) {
+	if pol.DryRun && !cfg.DryRun {
+		slog.Warn("the policy sets dry_run: true, so nothing will be deleted")
+		cfg.DryRun = true
+	}
+
 	e := &Engine{
 		cfg:     cfg,
 		policy:  pol,
@@ -104,12 +111,13 @@ func (e *Engine) Run(ctx context.Context) error {
 	slog.InfoContext(ctx, "found repositories", "count", len(repos))
 
 	var totalDeleted, totalProtected, totalSkipped int
+	var failures []error
 
 	for _, repo := range repos {
 		deleted, prot, skipped, err := e.processRepo(ctx, repo, protected)
 		if err != nil {
 			slog.ErrorContext(ctx, "error processing repository", "repo", repo, "error", err)
-			continue
+			failures = append(failures, err)
 		}
 		totalDeleted += deleted
 		totalProtected += prot
@@ -122,68 +130,132 @@ func (e *Engine) Run(ctx context.Context) error {
 		"k8s_protected", totalProtected,
 		"retained", totalSkipped,
 	)
+	if len(failures) > 0 {
+		return fmt.Errorf("cleanup finished with errors: %w", errors.Join(failures...))
+	}
 	return nil
 }
 
-// processRepo applies policy to a single repository and returns the number
-// of images deleted, K8s-protected, and retained.
+// processRepo applies policy to a single repository. It returns the number of
+// images deleted, K8s-protected and retained, and an error that joins the
+// deletions that failed. An image that couldn't be deleted counts as retained.
 func (e *Engine) processRepo(ctx context.Context, repo string, protected map[string]bool) (deleted, k8sProtected, retained int, err error) {
 	images, err := e.registry.ListImages(ctx, repo)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("listing images in %q: %w", repo, err)
 	}
 
-	// Sort by PushedAt descending so we keep the N most-recent first.
-	sortByPushedAtDesc(images)
+	var failures []error
+	needed := make(map[string]bool) // children of the images that stay
 
-	cutoff := time.Now().Add(-e.policy.MaxAgeDuration())
+	for _, d := range e.plan(images, protected) {
+		img := d.image
 
-	for i, img := range images {
-		reason, action := e.evaluateImage(ctx, img, i, cutoff, protected)
-
-		switch action {
-		case actionDelete:
-			if err2 := e.deleteImage(ctx, repo, img, reason); err2 != nil {
-				slog.ErrorContext(ctx, "failed to delete image", "digest", img.Digest, "error", err2)
+		if d.action == actionDelete && !needed[img.Digest] {
+			err := e.deleteImage(ctx, repo, img, d.reason)
+			if err == nil {
+				deleted++
+				continue
 			}
-			deleted++
-		case actionK8sProtect:
-			slog.InfoContext(ctx, "image protected by K8s guard",
-				"digest", img.Digest, "tags", img.Tags)
-			k8sProtected++
-			if err2 := e.auditor.Write(ctx, audit.Event{
-				Timestamp:    time.Now(),
-				Registry:     "gar",
-				Repository:   repo,
-				Digest:       img.Digest,
-				Tags:         img.Tags,
-				SizeBytes:    img.SizeBytes,
-				Reason:       reason,
-				DryRun:       e.cfg.DryRun,
-				K8sProtected: true,
-			}); err2 != nil {
-				slog.WarnContext(ctx, "audit write failed", "error", err2)
-			}
-		default:
+			slog.ErrorContext(ctx, "failed to delete image", "repository", repo, "digest", img.Digest, "error", err)
+			failures = append(failures, fmt.Errorf("%s: %w", repo, err))
+		}
+
+		// The image stays, so everything it points to must stay too. plan puts
+		// parents first, so none of its children has been deleted yet.
+		for _, child := range img.Children {
+			needed[child] = true
+		}
+		if d.action != actionK8sProtect {
 			retained++
+			continue
+		}
+
+		k8sProtected++
+		slog.InfoContext(ctx, "image protected by K8s guard",
+			"digest", img.Digest, "tags", img.Tags)
+		if err := e.auditor.Write(ctx, audit.Event{
+			Timestamp:    time.Now(),
+			Registry:     "gar",
+			Repository:   repo,
+			Digest:       img.Digest,
+			Tags:         img.Tags,
+			SizeBytes:    img.SizeBytes,
+			Reason:       d.reason,
+			DryRun:       e.cfg.DryRun,
+			K8sProtected: true,
+		}); err != nil {
+			slog.WarnContext(ctx, "audit write failed", "error", err)
 		}
 	}
 
-	return deleted, k8sProtected, retained, nil
+	return deleted, k8sProtected, retained, errors.Join(failures...)
 }
 
 type imageAction int
 
 const (
-	actionRetain    imageAction = iota
+	actionRetain imageAction = iota
 	actionDelete
 	actionK8sProtect
 )
 
-func (e *Engine) evaluateImage(ctx context.Context, img registry.Image, rankIdx int, cutoff time.Time, protected map[string]bool) (reason string, action imageAction) {
-	// K8s guard takes precedence.
+// decision is the policy's verdict on one image, before the images that point
+// to it are taken into account.
+type decision struct {
+	image  registry.Image
+	reason string
+	action imageAction
+}
+
+// plan evaluates every image and returns the decisions with each multi-arch
+// image ahead of its children.
+func (e *Engine) plan(images []registry.Image, protected map[string]bool) []decision {
+	// Rank newest first, so we keep the N most recent.
+	sortByPushedAtDesc(images)
+
+	isChild := make(map[string]bool)
+	for _, img := range images {
+		for _, child := range img.Children {
+			isChild[child] = true
+		}
+	}
+
+	// Each image name has its own keep slots. Untagged images have separate
+	// ones, so they can't push tagged images out. The untagged parts of a
+	// multi-arch image get none: they stay or go with the image itself.
+	type slots struct {
+		name   string
+		tagged bool
+	}
+	used := make(map[slots]int)
+	cutoff := time.Now().Add(-e.policy.MaxAgeDuration())
+
+	decisions := make([]decision, 0, len(images))
+	for _, img := range images {
+		tagged := len(img.Tags) > 0
+		withinKeep := false
+		if tagged || !isChild[img.Digest] {
+			group := slots{img.Repository, tagged}
+			withinKeep = used[group] < e.policy.KeepCount
+			used[group]++
+		}
+		reason, action := e.evaluateImage(img, withinKeep, cutoff, protected)
+		decisions = append(decisions, decision{img, reason, action})
+	}
+	return parentsFirst(decisions)
+}
+
+func (e *Engine) evaluateImage(img registry.Image, withinKeep bool, cutoff time.Time, protected map[string]bool) (reason string, action imageAction) {
+	// K8s guard takes precedence. A node may report the platform image it runs
+	// rather than the multi-arch image it was deployed from, so either counts.
 	if protected[img.Digest] {
 		return "k8s_in_use", actionK8sProtect
+	}
+	for _, child := range img.Children {
+		if protected[child] {
+			return "k8s_in_use", actionK8sProtect
+		}
 	}
 
 	// Untagged images are deleted immediately if policy says so.
@@ -199,12 +271,12 @@ func (e *Engine) evaluateImage(ctx context.Context, img registry.Image, rankIdx 
 	}
 
 	// Keep the N most-recent images.
-	if rankIdx < e.policy.KeepCount {
+	if withinKeep {
 		return "within_keep_count", actionRetain
 	}
 
-	// Delete if older than max_age.
-	if e.policy.MaxAgeDuration() > 0 && img.PushedAt.Before(cutoff) {
+	// Delete if older than max_age. A missing push time isn't proof of age.
+	if e.policy.MaxAgeDuration() > 0 && !img.PushedAt.IsZero() && img.PushedAt.Before(cutoff) {
 		return "exceeds_max_age", actionDelete
 	}
 
@@ -240,9 +312,42 @@ func (e *Engine) deleteImage(ctx context.Context, repo string, img registry.Imag
 	return nil
 }
 
-// sortByPushedAtDesc sorts images newest-first in-place.
+// sortByPushedAtDesc sorts images newest-first in-place. Ties are broken by
+// digest, so a live run selects the same images as the dry run before it.
 func sortByPushedAtDesc(images []registry.Image) {
 	sort.Slice(images, func(i, j int) bool {
-		return images[i].PushedAt.After(images[j].PushedAt)
+		if !images[i].PushedAt.Equal(images[j].PushedAt) {
+			return images[i].PushedAt.After(images[j].PushedAt)
+		}
+		return images[i].Digest < images[j].Digest
 	})
+}
+
+// parentsFirst reorders decisions so that every image comes before the images
+// it points to, and otherwise keeps their order.
+func parentsFirst(decisions []decision) []decision {
+	parents := make(map[string][]int)
+	for i, d := range decisions {
+		for _, child := range d.image.Children {
+			parents[child] = append(parents[child], i)
+		}
+	}
+
+	ordered := make([]decision, 0, len(decisions))
+	visited := make([]bool, len(decisions))
+	var visit func(i int)
+	visit = func(i int) {
+		if visited[i] {
+			return
+		}
+		visited[i] = true
+		for _, parent := range parents[decisions[i].image.Digest] {
+			visit(parent)
+		}
+		ordered = append(ordered, decisions[i])
+	}
+	for i := range decisions {
+		visit(i)
+	}
+	return ordered
 }
