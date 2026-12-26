@@ -17,18 +17,12 @@
 | Part | State |
 |------|-------|
 | CLI and YAML policy loading | Working |
-| Rule evaluation | Works against an in-memory registry, with known gaps (below) |
+| Rule evaluation | Works against an in-memory registry |
 | Audit events as structured logs | Working |
 | Artifact Registry client (list, untag, delete) | Stub: returns no repositories and makes no API calls |
 | Kubernetes guard (keep images that workloads use) | Stub: protects nothing |
 | BigQuery audit trail | Stub: logs a line, writes no rows |
 | Terraform | Draft: no container image is published for the Cloud Run Job |
-
-Known gaps in the rules, to fix before the real client is added:
-
-- Untagged images take up `keep` slots, so older tagged images can be selected for deletion sooner than expected.
-- With `delete_untagged: true`, the per-platform images behind a multi-arch tag count as untagged.
-- `keep` applies to a whole repository, not to each image in it.
 
 The delivery plan is in [ARCHITECTURE.md](ARCHITECTURE.md#five-phase-delivery-plan).
 
@@ -37,7 +31,8 @@ If you need age-based or keep-most-recent cleanup today, use Artifact Registry's
 ## Features
 
 - **Policy-as-code:** retention rules in `policy.yaml`, reviewed via pull request
-- **Dry-run by default:** nothing is treated as a live run without `--live`
+- **Dry-run by default:** a live run needs both `--live` and `dry_run: false` in the policy
+- **Multi-arch aware:** the per-platform images of a multi-arch image stay for as long as it does
 - **Tag protection:** tags that match your `protect_tags` patterns are kept; the sample policy covers `v1.2.3`, `stable` and `production`
 
 Planned:
@@ -59,17 +54,17 @@ make build
   --policy policy.yaml
 ```
 
-`--live` turns off dry-run mode. It deletes nothing in this version. The `dry_run` setting in `policy.yaml` is read but not enforced yet, so `--live` overrides it.
+A live run needs both `--live` and `dry_run: false` in the policy. It deletes nothing in this version.
 
 ## Policy File
 
 Edit `policy.yaml` to configure retention rules:
 
 ```yaml
-dry_run: true          # not enforced yet: only the --live flag is checked
+dry_run: true          # a live run needs false here and the --live flag
 
-keep: 10               # retain the 10 most-recently pushed images per repo
-max_age: 30d           # delete images older than 30 days
+keep: 10               # retain the 10 most-recently pushed tagged images of each image name
+max_age: 30d           # delete other images older than 30 days
 
 protect_tags:          # these tags are NEVER deleted
   - "^v\\d+\\.\\d+\\.\\d+$"   # semver releases
@@ -78,6 +73,13 @@ protect_tags:          # these tags are NEVER deleted
 
 delete_untagged: true  # delete digests with no tags immediately
 ```
+
+How the rules work together:
+
+- `keep` counts tagged images for each image name, such as `my-repo/api`. With `delete_untagged: false`, the 10 newest untagged images are kept as well.
+- The per-platform images of a multi-arch image follow it: they are kept while it is kept, even if they have no tags.
+- If a deletion fails, the run carries on with the other images, then exits with an error.
+- Unknown keys, a negative `keep` and a `max_age` that isn't a positive duration are errors, so a typo can't switch off a rule. If `dry_run` is left out, it is `true`.
 
 Policy changes must go through a pull request — the policy is applied on the next scheduled run.
 
@@ -128,7 +130,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for full design documentation.
 | `--policy` | `policy.yaml` | Path to YAML policy file |
 | `--project` | `$GOOGLE_CLOUD_PROJECT` | GCP project ID |
 | `--location` | `us-central1` | GAR location |
-| `--live` | `false` | Turn off dry-run mode (deletes nothing in this version) |
+| `--live` | `false` | Allow deletions, if the policy also sets `dry_run: false` (deletes nothing in this version) |
 
 ## Architecture
 

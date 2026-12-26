@@ -326,3 +326,54 @@ func TestValidate_Idempotent(t *testing.T) {
 		t.Error("v1 should be protected after double Validate")
 	}
 }
+
+func TestLoadFile_RejectsRiskyPolicies(t *testing.T) {
+	for _, tc := range []struct{ name, content string }{
+		{"misspelled key", "keep: 5\nprotect_tag:\n  - \"^stable$\"\n"},
+		{"empty file", "# nothing here\n"},
+		{"negative keep", "keep: -1\n"},
+		{"negative max_age", "max_age: -30d\n"},
+		{"zero max_age", "max_age: 0d\n"},
+		{"trailing text in max_age", "max_age: 1w30d\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "policy.yaml")
+			if err := os.WriteFile(path, []byte(tc.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := policy.LoadFile(path); err == nil {
+				t.Errorf("expected an error for %q", tc.content)
+			}
+		})
+	}
+}
+
+func TestLoadFile_DryRunUnlessTurnedOff(t *testing.T) {
+	for content, want := range map[string]bool{
+		"keep: 5\n":                 true,
+		"keep: 5\ndry_run: true\n":  true,
+		"keep: 5\ndry_run: false\n": false,
+	} {
+		path := filepath.Join(t.TempDir(), "policy.yaml")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, err := policy.LoadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.DryRun != want {
+			t.Errorf("%q: DryRun = %v, want %v", content, p.DryRun, want)
+		}
+	}
+}
+
+func TestSamplePolicyIsValid(t *testing.T) {
+	p, err := policy.LoadFile("../../policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.DryRun {
+		t.Error("the sample policy must be a dry run")
+	}
+}

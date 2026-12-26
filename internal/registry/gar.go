@@ -79,6 +79,8 @@ func (c *GARClient) UntagImage(ctx context.Context, repository, digest, tag stri
 type FakeClient struct {
 	Repos  []string
 	Images map[string][]Image
+	// DeleteErrors makes DeleteImage fail for the given digests.
+	DeleteErrors map[string]error
 	// Deleted records digest strings passed to DeleteImage.
 	Deleted []string
 	// Untagged records "digest:tag" strings passed to UntagImage.
@@ -95,6 +97,9 @@ func (f *FakeClient) ListImages(_ context.Context, repository string) ([]Image, 
 
 func (f *FakeClient) DeleteImage(_ context.Context, _, digest string, dryRun bool) error {
 	if !dryRun {
+		if err := f.DeleteErrors[digest]; err != nil {
+			return err
+		}
 		f.Deleted = append(f.Deleted, digest)
 	}
 	return nil

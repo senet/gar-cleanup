@@ -72,7 +72,7 @@ policy.yaml           ← Default policy (dry_run: true, keep: 10, max_age: 30d)
 ## Key Architectural Decisions
 
 ### 1. Dry-run by default
-The policy file defaults to `dry_run: true`. The intended design is that live deletions need an explicit `--live` flag **and** `dry_run: false` in the policy. Today only `--live` is checked; the policy setting must be enforced before the real registry client is added.
+The policy file defaults to `dry_run: true`. Live deletions need an explicit `--live` flag **and** `dry_run: false` in the policy. If the policy leaves `dry_run` out, it is `true`.
 
 ### 2. Policy-as-code
 `policy.yaml` is committed to the repository and changes go through pull request review. The policy is mounted into the Cloud Run Job at runtime (via Secret Manager volume in production).
@@ -111,22 +111,28 @@ For local development, `gcloud auth application-default login` provides equivale
 
 ```
 LoadFile(path) → Policy{
-  keep:            int           // retain N most-recent images
+  keep:            int           // retain N most-recent tagged images per image name
   max_age:         duration      // delete images older than this
   protect_tags:    []*regexp     // never delete matching tags
   delete_untagged: bool          // delete digests with no tags
-  dry_run:         bool          // policy-level dry-run override
+  dry_run:         bool          // policy-level dry-run override, true if left out
 }
 ```
 
 ### Evaluation order (per image, newest-first)
 
-1. **K8s guard** — if digest is in use by any Pod/RS, `actionK8sProtect`
+1. **K8s guard** — if the digest, or a per-platform image it points to, is in use by any Pod/RS, `actionK8sProtect`
 2. **Untagged** — if no tags and `delete_untagged: true`, `actionDelete`
 3. **Protected tag** — if any tag matches `protect_tags`, `actionRetain`
-4. **Keep count** — if rank < `keep`, `actionRetain`
-5. **Max age** — if pushed before cutoff, `actionDelete`
+4. **Keep count** — if among the `keep` newest with the same image name, `actionRetain`. Tagged and untagged images are ranked separately, and the untagged parts of a multi-arch image aren't ranked
+5. **Max age** — if pushed before cutoff, `actionDelete`. An unknown push time doesn't count as old
 6. **Default** — `actionRetain`
+
+### Multi-arch images
+
+A multi-arch image is an index that points to per-platform images, which usually have no tags. `registry.Image.Children` lists them, and the registry client must fill it in or fail: Artifact Registry returns them as `imageManifests` on a `DockerImage`.
+
+Images are processed parents first. When an image is retained, protected, or fails to delete, everything it points to is retained as well. An index is therefore never left without its parts.
 
 ---
 
