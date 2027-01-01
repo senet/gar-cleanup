@@ -28,7 +28,8 @@ resource "google_project_iam_member" "gar_cleanup_gar" {
   member  = "serviceAccount:${google_service_account.gar_cleanup.email}"
 }
 
-# Read-only K8s cluster access for the image guard.
+# Lets the Kubernetes guard sign in to GKE clusters. Listing their workloads also
+# needs kubernetes/guard-rbac.yaml in each cluster.
 resource "google_project_iam_member" "gar_cleanup_k8s" {
   project = var.project_id
   role    = "roles/container.clusterViewer"

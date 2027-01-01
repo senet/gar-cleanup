@@ -4,7 +4,7 @@
 
 `gar-cleanup` is a Go binary that manages the lifecycle of container images stored in **Google Artifact Registry (GAR)**. It is a policy-driven tool designed to run as a scheduled **Cloud Run Job**.
 
-> This document describes the target design. The Kubernetes guard and the BigQuery writer aren't built yet, so a live run needs `--no-k8s-guard` and audit events go to the log only. See the delivery plan below.
+> This document describes the target design. The BigQuery writer isn't built yet, so audit events go to the log only. The Cloud Run Job in `terraform/` doesn't use the Kubernetes guard yet. See the delivery plan below.
 
 The system is designed to provide:
 - **Policy-as-code** image retention rules (YAML, reviewed via PR)
@@ -31,7 +31,7 @@ The system is designed to provide:
 | Phase | Scope | Status |
 |-------|-------|--------|
 | **1 – Core Engine** | Go binary, Cobra CLI, policy engine, engine orchestration, dry-run mode | ✅ Done |
-| **2 – K8s Guard** | client-go integration; protect digests in use by Pods/RS | 🔲 Not built (`ClusterGuard` returns an error; live runs need `--no-k8s-guard`) |
+| **2 – K8s Guard** | client-go integration; protect images that workloads use | ✅ Done, tested against a Kubernetes API server, not on GKE |
 | **3 – Real GAR Client** | Artifact Registry REST API calls via google.golang.org/api | ✅ Done, tested against a stand-in server |
 | **4 – BigQuery Audit** | Stream deletion events to BQ for dashboards | 🔲 Not built (`BigQueryWriter` returns an error; `LogWriter` active) |
 | **5 – Multi-region** | Iterate over multiple GAR locations and registries | 🔲 Planned |
@@ -56,9 +56,15 @@ internal/
     engine.go         ← Orchestrates inventory → evaluation → delete → audit
     engine_test.go    ← Engine tests using FakeClient
   k8s/
-    guard.go          ← Guard interface, NoopGuard, ClusterGuard stub (→ client-go in phase 2)
+    guard.go          ← Guard interface, NoopGuard
+    images.go         ← Set of images in use, matched by digest or by name and tag
+    cluster.go        ← ClusterGuard: reads the workloads of one or more clusters (client-go)
+    k8stest/          ← Stand-in Kubernetes API server for tests
   audit/
     audit.go          ← Writer interface, LogWriter (active), BigQueryWriter stub (→ phase 4)
+
+kubernetes/
+  guard-rbac.yaml     ← Role that lets the guard list workloads
 
 terraform/
   main.tf             ← Service account, Cloud Run Job, Scheduler, BigQuery table
@@ -106,6 +112,8 @@ Authentication uses **Workload Identity** — the Cloud Run Job runs as the `gar
 
 For local development, `gcloud auth application-default login` provides equivalent credentials.
 
+The guard connects with a kubeconfig or an in-cluster service account. `roles/container.clusterViewer` only lets the account sign in to GKE clusters; permission to list workloads comes from `kubernetes/guard-rbac.yaml`, applied to each cluster.
+
 ---
 
 ## Policy Engine Design
@@ -122,7 +130,7 @@ LoadFile(path) → Policy{
 
 ### Evaluation order (per image, newest-first)
 
-1. **K8s guard** — if the digest, or a per-platform image it points to, is in use by any Pod/RS, `actionK8sProtect`
+1. **K8s guard** — if a workload uses the digest, a per-platform image it points to, or one of its tags, `actionK8sProtect`
 2. **Untagged** — if attached to another image (a signature or SBOM) or less than a day old, `actionRetain`; otherwise, if `delete_untagged: true`, `actionDelete`
 3. **Protected tag** — if any tag matches `protect_tags`, `actionRetain`
 4. **Keep count** — if among the `keep` newest with the same image name, `actionRetain`. Tagged and untagged images are ranked separately, and the untagged parts of a multi-arch image aren't ranked
@@ -153,7 +161,24 @@ Tags are not removed separately. `force=true` deletes the image and its tags in 
 
 An artifact counts as attached to another image if the API reports an `artifactType` for it. Such artifacts stay after their image is deleted.
 
-A live run can't start without a Kubernetes guard, unless `--no-k8s-guard` accepts that. `ClusterGuard` fails instead of returning an empty set, which would look like "no image is in use".
+---
+
+## Kubernetes Guard
+
+`ClusterGuard` lists ten built-in resources in every cluster it is given: Pods, PodTemplates, ReplicationControllers, ControllerRevisions, DaemonSets, Deployments, ReplicaSets, StatefulSets, CronJobs and Jobs. Pods alone aren't enough: a CronJob between runs, a workload scaled to zero and the version that a rollback returns to have none.
+
+It uses client-go's dynamic client and collects image fields by name at any depth, rather than through typed structs. Typed structs drop fields that are newer than the library, such as the digest of an image volume in a Pod's status (Kubernetes 1.36).
+
+| Case | What happens |
+|------|--------------|
+| Image named by digest, or reported by a node | Matched by digest, under any image name |
+| Image named by tag | Matched by tag and by image name within the repository. The registry and repository are ignored, because `gcr.io`, virtual repositories and mirrors serve the same image under another path |
+| Node reports one platform of a multi-arch image | The multi-arch image that points to it is kept, with all its parts |
+| Cluster unreachable, or any of the resources can't be listed | The run stops: missing information would look like "no image is in use" |
+| Cluster without any workload | The run stops, because it is more likely the wrong cluster |
+| Long live run | Before a deletion, the clusters are read again if the last reading is over five minutes old. If that fails, the run stops |
+
+A live run can't start without a guard, unless `--no-k8s-guard` accepts that.
 
 ---
 

@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 
 	"github.com/senet/gar-cleanup/internal/engine"
+	"github.com/senet/gar-cleanup/internal/k8s"
 	"github.com/senet/gar-cleanup/internal/policy"
 	"github.com/spf13/cobra"
 )
@@ -35,6 +37,7 @@ func newRootCmd(opts ...engine.Option) *cobra.Command {
 	var (
 		policyFile string
 		live       bool
+		clusters   k8s.Config
 		noK8sGuard bool
 		project    string
 		location   string
@@ -67,9 +70,18 @@ set dry_run: false in the policy.`,
 				WithoutK8sGuard: noK8sGuard,
 			}
 
+			opts := slices.Clone(opts)
+			if clusters.Enabled() {
+				guard, err := k8s.NewClusterGuard(clusters)
+				if err != nil {
+					return fmt.Errorf("setting up the Kubernetes guard: %w", err)
+				}
+				opts = append(opts, engine.WithGuard(guard))
+			}
+
 			eng, err := engine.New(cfg, pol, opts...)
 			if errors.Is(err, engine.ErrNoK8sGuard) {
-				return fmt.Errorf("%w; check the dry run first, then pass --no-k8s-guard to delete without this protection", err)
+				return fmt.Errorf("%w; pass --k8s-context for every cluster that uses them, or --no-k8s-guard to delete without this protection", err)
 			}
 			if err != nil {
 				return fmt.Errorf("creating engine: %w", err)
@@ -81,9 +93,16 @@ set dry_run: false in the policy.`,
 
 	run.Flags().StringVar(&policyFile, "policy", "policy.yaml", "Path to YAML policy file")
 	run.Flags().BoolVar(&live, "live", false, "Execute live deletions; the policy must also set dry_run: false")
-	run.Flags().BoolVar(&noK8sGuard, "no-k8s-guard", false, "Allow --live although gar-cleanup can't see which images Kubernetes workloads use")
+	run.Flags().StringArrayVar(&clusters.Contexts, "k8s-context", nil, "Keep the images that the cluster of this kubeconfig context uses; repeat it for every cluster")
+	run.Flags().StringVar(&clusters.Kubeconfig, "kubeconfig", "", "Kubeconfig file (default $KUBECONFIG or ~/.kube/config); without --k8s-context, its current context is used")
+	run.Flags().BoolVar(&clusters.InCluster, "k8s-in-cluster", false, "Keep the images that the cluster gar-cleanup runs in uses")
+	run.Flags().BoolVar(&noK8sGuard, "no-k8s-guard", false, "Allow --live without checking which images Kubernetes workloads use")
 	run.Flags().StringVar(&project, "project", os.Getenv("GOOGLE_CLOUD_PROJECT"), "GCP project ID")
 	run.Flags().StringVar(&location, "location", "us-central1", "GAR location")
+
+	for _, flag := range []string{"k8s-context", "kubeconfig", "k8s-in-cluster"} {
+		run.MarkFlagsMutuallyExclusive("no-k8s-guard", flag)
+	}
 
 	versionCmd := &cobra.Command{
 		Use:   "version",

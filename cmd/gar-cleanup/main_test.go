@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/senet/gar-cleanup/internal/engine"
+	"github.com/senet/gar-cleanup/internal/k8s/k8stest"
 	"github.com/senet/gar-cleanup/internal/registry"
 	"github.com/senet/gar-cleanup/internal/registry/gartest"
 	artifactregistry "google.golang.org/api/artifactregistry/v1"
@@ -129,6 +130,59 @@ func TestRunCommand_AgainstRegistry(t *testing.T) {
 
 			cmd := newRootCmd(engine.WithRegistry(client))
 			cmd.SetArgs(append([]string{"run", "--project", "p", "--location", "us", "--policy", path}, tc.args...))
+			err = cmd.Execute()
+			if (err == nil) != (tc.err == "") || (err != nil && !strings.Contains(err.Error(), tc.err)) {
+				t.Errorf("got error %v, want %q", err, tc.err)
+			}
+			if got := srv.Digests(); !slices.Equal(got, tc.left) {
+				t.Errorf("left in the registry: %v, want %v", got, tc.left)
+			}
+		})
+	}
+}
+
+func TestRunCommand_WithKubernetesGuard(t *testing.T) {
+	everything := []string{"leftover", "new-amd64", "new-index", "old-amd64", "old-index", "release", "signature"}
+	onlyOldInUse := []string{"new-amd64", "new-index", "old-amd64", "old-index", "release", "signature"}
+	cronJob := `{"spec": {"jobTemplate": {"spec": {"template": {"spec": {"containers": [{"image": "us-docker.pkg.dev/p/docker/team/app:build-7"}]}}}}}}`
+	platform := `{"status": {"containerStatuses": [{"imageID": "us-docker.pkg.dev/p/docker/team/app@old-amd64"}]}}`
+	unrelated := `{"spec": {"containers": [{"image": "registry.k8s.io/pause:3.10"}]}}`
+
+	for _, tc := range []struct {
+		name               string
+		resource, workload string
+		fail               map[string]int
+		args               []string
+		left               []string
+		err                string
+	}{
+		{name: "named by tag in a CronJob", resource: "batch/v1/cronjobs", workload: cronJob, args: []string{"--live"}, left: onlyOldInUse},
+		{name: "platform image on a node", resource: "v1/pods", workload: platform, args: []string{"--live"}, left: onlyOldInUse},
+		{name: "not in use", resource: "v1/pods", workload: unrelated, args: []string{"--live"}, left: []string{"new-amd64", "new-index", "release", "signature"}},
+		{name: "dry run", resource: "v1/pods", workload: unrelated, left: everything},
+		{name: "not allowed to list", resource: "v1/pods", workload: unrelated, fail: map[string]int{"jobs": 403}, args: []string{"--live"}, left: everything, err: "listing jobs"},
+		{name: "unknown context", resource: "v1/pods", workload: unrelated, args: []string{"--live", "--k8s-context", "typo"}, left: everything, err: "typo"},
+		{name: "with --no-k8s-guard", resource: "v1/pods", workload: unrelated, args: []string{"--live", "--no-k8s-guard"}, left: everything, err: "no-k8s-guard"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "policy.yaml")
+			content := "keep: 1\nmax_age: 30d\nprotect_tags: [\"^v[0-9]\"]\ndelete_untagged: true\ndry_run: false\n"
+			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			srv := fakeRegistry(t)
+			client, err := registry.NewGARClient("p", "us", srv.Options()...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cluster := k8stest.New(t)
+			cluster.Fail = tc.fail
+			cluster.Add(t, tc.resource, tc.workload)
+			kubeconfig := k8stest.Kubeconfig(t, "", map[string]*k8stest.Server{"prod": cluster})
+
+			cmd := newRootCmd(engine.WithRegistry(client))
+			cmd.SetArgs(append([]string{"run", "--project", "p", "--location", "us", "--policy", path,
+				"--kubeconfig", kubeconfig, "--k8s-context", "prod"}, tc.args...))
 			err = cmd.Execute()
 			if (err == nil) != (tc.err == "") || (err != nil && !strings.Contains(err.Error(), tc.err)) {
 				t.Errorf("got error %v, want %q", err, tc.err)
