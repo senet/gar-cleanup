@@ -5,7 +5,7 @@ package k8s
 
 import (
 	"context"
-	"log/slog"
+	"errors"
 )
 
 // Guard builds a set of image references that are actively used by
@@ -27,13 +27,16 @@ func (NoopGuard) ProtectedDigests(_ context.Context) (map[string]bool, error) {
 // Compile-time interface check.
 var _ Guard = NoopGuard{}
 
+// ErrNotImplemented is returned by ClusterGuard until it can query clusters.
+var ErrNotImplemented = errors.New("the Kubernetes guard is not implemented yet")
+
 // ClusterGuard queries one or more Kubernetes clusters via client-go and
 // returns all image digests referenced by Pods and ReplicaSets (including
 // scaled-to-zero RS) so the engine can protect them from deletion.
 //
-// In phase 2 this connects via in-cluster service account or kubeconfig.
-// The stub implementation logs a warning and returns an empty set so the
-// engine can still run without a live cluster.
+// In phase 2 this connects via in-cluster service account or kubeconfig. Until
+// then it returns ErrNotImplemented, which stops the run: an empty set would
+// look like "no image is in use".
 type ClusterGuard struct {
 	// Kubeconfigs is a list of kubeconfig file paths (one per cluster).
 	// If empty, in-cluster config is attempted.
@@ -46,8 +49,7 @@ func (g *ClusterGuard) ProtectedDigests(ctx context.Context) (map[string]bool, e
 	// TODO(phase2): iterate g.Kubeconfigs, build clientsets with client-go,
 	// list Pods and ReplicaSets, extract image references, resolve digests
 	// via the registry API.
-	slog.WarnContext(ctx, "K8s guard is a stub; no digests will be protected from K8s clusters")
-	return map[string]bool{}, nil
+	return nil, ErrNotImplemented
 }
 
 var _ Guard = (*ClusterGuard)(nil)

@@ -4,7 +4,7 @@
 
 `gar-cleanup` is a Go binary that manages the lifecycle of container images stored in **Google Artifact Registry (GAR)**. It is a policy-driven tool designed to run as a scheduled **Cloud Run Job**.
 
-> This document describes the target design. The Artifact Registry client, Kubernetes guard and BigQuery writer are still stubs, so the current version deletes nothing. See the delivery plan below.
+> This document describes the target design. The Kubernetes guard and the BigQuery writer aren't built yet, so a live run needs `--no-k8s-guard` and audit events go to the log only. See the delivery plan below.
 
 The system is designed to provide:
 - **Policy-as-code** image retention rules (YAML, reviewed via PR)
@@ -31,9 +31,9 @@ The system is designed to provide:
 | Phase | Scope | Status |
 |-------|-------|--------|
 | **1 – Core Engine** | Go binary, Cobra CLI, policy engine, engine orchestration, dry-run mode | ✅ Done |
-| **2 – K8s Guard** | client-go integration; protect digests in use by Pods/RS | 🔲 Stub (`NoopGuard` + `ClusterGuard` interface ready) |
-| **3 – Real GAR Client** | Artifact Registry REST API calls via google.golang.org/api | 🔲 Stub (`GARClient` scaffolded, methods return nil) |
-| **4 – BigQuery Audit** | Stream deletion events to BQ for dashboards | 🔲 Stub (`BigQueryWriter` scaffolded, `LogWriter` active) |
+| **2 – K8s Guard** | client-go integration; protect digests in use by Pods/RS | 🔲 Not built (`ClusterGuard` returns an error; live runs need `--no-k8s-guard`) |
+| **3 – Real GAR Client** | Artifact Registry REST API calls via google.golang.org/api | ✅ Done, tested against a stand-in server |
+| **4 – BigQuery Audit** | Stream deletion events to BQ for dashboards | 🔲 Not built (`BigQueryWriter` returns an error; `LogWriter` active) |
 | **5 – Multi-region** | Iterate over multiple GAR locations and registries | 🔲 Planned |
 
 ---
@@ -49,8 +49,9 @@ internal/
     policy.go         ← YAML policy loading, tag regex protection, duration parsing
     policy_test.go    ← Policy validation and evaluation tests
   registry/
-    registry.go       ← Client interface (ListRepositories, ListImages, Delete, Untag)
-    gar.go            ← GARClient stub (→ real API in phase 3) + FakeClient for tests
+    registry.go       ← Client interface (ListRepositories, ListImages, DeleteImage)
+    gar.go            ← GARClient (Artifact Registry REST API) + FakeClient for tests
+    gartest/          ← Stand-in Artifact Registry server for tests
   engine/
     engine.go         ← Orchestrates inventory → evaluation → delete → audit
     engine_test.go    ← Engine tests using FakeClient
@@ -122,7 +123,7 @@ LoadFile(path) → Policy{
 ### Evaluation order (per image, newest-first)
 
 1. **K8s guard** — if the digest, or a per-platform image it points to, is in use by any Pod/RS, `actionK8sProtect`
-2. **Untagged** — if no tags and `delete_untagged: true`, `actionDelete`
+2. **Untagged** — if attached to another image (a signature or SBOM) or less than a day old, `actionRetain`; otherwise, if `delete_untagged: true`, `actionDelete`
 3. **Protected tag** — if any tag matches `protect_tags`, `actionRetain`
 4. **Keep count** — if among the `keep` newest with the same image name, `actionRetain`. Tagged and untagged images are ranked separately, and the untagged parts of a multi-arch image aren't ranked
 5. **Max age** — if pushed before cutoff, `actionDelete`. An unknown push time doesn't count as old
@@ -133,6 +134,26 @@ LoadFile(path) → Policy{
 A multi-arch image is an index that points to per-platform images, which usually have no tags. `registry.Image.Children` lists them, and the registry client must fill it in or fail: Artifact Registry returns them as `imageManifests` on a `DockerImage`.
 
 Images are processed parents first. When an image is retained, protected, or fails to delete, everything it points to is retained as well. An index is therefore never left without its parts.
+
+---
+
+## Artifact Registry Client
+
+`GARClient` uses the official Go library for the Artifact Registry REST API (`google.golang.org/api/artifactregistry/v1`).
+
+| Step | API method | Notes |
+|------|------------|-------|
+| List repositories | `repositories.list` | Keeps Docker repositories in standard mode |
+| List images | `dockerImages.list` | If a multi-arch image comes without its parts, it reads the image on its own, and fails the repository if they are still missing |
+| Check | `dockerImages.get` | Right before a deletion; a changed set of tags stops it |
+| Delete | `packages.versions.delete` | `force=true` only for images that were listed with tags |
+| Wait | `operations.get` | A deletion counts only once the operation has finished without an error |
+
+Tags are not removed separately. `force=true` deletes the image and its tags in one step, so a failure leaves both in place. An untagged image is deleted without `force`, so the API refuses if it has been tagged in the meantime.
+
+An artifact counts as attached to another image if the API reports an `artifactType` for it. Such artifacts stay after their image is deleted.
+
+A live run can't start without a Kubernetes guard, unless `--no-k8s-guard` accepts that. `ClusterGuard` fails instead of returning an empty set, which would look like "no image is in use".
 
 ---
 

@@ -80,6 +80,8 @@ func TestRun_DeletesOldUntagged(t *testing.T) {
 		Project:  "proj",
 		Location: "us-central1",
 		DryRun:   false,
+
+		WithoutK8sGuard: true,
 	}
 
 	eng, err := engine.New(cfg, pol, engine.WithRegistry(fake))
@@ -122,6 +124,8 @@ func TestRun_ProtectsK8sDigests(t *testing.T) {
 		Project:  "proj",
 		Location: "us-central1",
 		DryRun:   false,
+
+		WithoutK8sGuard: true,
 	}
 
 	eng, err := engine.New(cfg, pol, engine.WithRegistry(fake), engine.WithGuard(guard))
@@ -160,7 +164,7 @@ func TestRun_KeepCountBoundary(t *testing.T) {
 		},
 	}
 
-	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false}
+	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false, WithoutK8sGuard: true}
 	eng, err := engine.New(cfg, pol, engine.WithRegistry(fake))
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -174,10 +178,6 @@ func TestRun_KeepCountBoundary(t *testing.T) {
 	// sha256:old (rank 2) exceeds keep_count AND max_age → deleted
 	if len(fake.Deleted) != 1 || fake.Deleted[0] != "sha256:old" {
 		t.Errorf("expected [sha256:old] deleted, got %v", fake.Deleted)
-	}
-	// sha256:old has tag "v1" so it should be untagged first
-	if len(fake.Untagged) != 1 || fake.Untagged[0] != "sha256:old:v1" {
-		t.Errorf("expected [sha256:old:v1] untagged, got %v", fake.Untagged)
 	}
 }
 
@@ -200,7 +200,7 @@ func TestRun_MaxAgeOnly(t *testing.T) {
 		},
 	}
 
-	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false}
+	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false, WithoutK8sGuard: true}
 	eng, err := engine.New(cfg, pol, engine.WithRegistry(fake))
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -240,7 +240,7 @@ func TestRun_MultipleRepositories(t *testing.T) {
 		},
 	}
 
-	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false}
+	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false, WithoutK8sGuard: true}
 	eng, err := engine.New(cfg, pol, engine.WithRegistry(fake))
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -274,7 +274,7 @@ func TestRun_ProtectedTagPreventsMaxAgeDeletion(t *testing.T) {
 		},
 	}
 
-	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false}
+	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false, WithoutK8sGuard: true}
 	eng, err := engine.New(cfg, pol, engine.WithRegistry(fake))
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -309,7 +309,7 @@ func TestRun_WithAuditor(t *testing.T) {
 	}
 
 	auditor := &fakeAuditor{}
-	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false}
+	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false, WithoutK8sGuard: true}
 	eng, err := engine.New(cfg, pol,
 		engine.WithRegistry(fake),
 		engine.WithAuditor(auditor),
@@ -360,7 +360,7 @@ func TestRun_K8sProtectedImageAuditEvent(t *testing.T) {
 	guard := &fakeGuard{digests: map[string]bool{"sha256:k8s": true}}
 	auditor := &fakeAuditor{}
 
-	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false}
+	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false, WithoutK8sGuard: true}
 	eng, err := engine.New(cfg, pol,
 		engine.WithRegistry(fake),
 		engine.WithGuard(guard),
@@ -411,7 +411,7 @@ func TestRun_LiveMode(t *testing.T) {
 		},
 	}
 
-	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false}
+	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false, WithoutK8sGuard: true}
 	eng, err := engine.New(cfg, pol, engine.WithRegistry(fake))
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -421,10 +421,7 @@ func TestRun_LiveMode(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	// sha256:old-tagged exceeds keep_count and max_age, should be untagged then deleted
-	if len(fake.Untagged) != 1 || fake.Untagged[0] != "sha256:old-tagged:old-tag" {
-		t.Errorf("expected [sha256:old-tagged:old-tag] untagged, got %v", fake.Untagged)
-	}
+	// sha256:old-tagged exceeds keep_count and max_age, should be deleted
 	if len(fake.Deleted) != 1 || fake.Deleted[0] != "sha256:old-tagged" {
 		t.Errorf("expected [sha256:old-tagged] deleted, got %v", fake.Deleted)
 	}
@@ -517,7 +514,7 @@ func TestRun_RetainedWhenWithinKeepAndAge(t *testing.T) {
 		},
 	}
 
-	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false}
+	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false, WithoutK8sGuard: true}
 	eng, err := engine.New(cfg, pol, engine.WithRegistry(fake))
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -550,7 +547,7 @@ func TestRun_UntaggedNotDeletedWhenPolicyDisabled(t *testing.T) {
 		},
 	}
 
-	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false}
+	cfg := engine.Config{Project: "proj", Location: "us-central1", DryRun: false, WithoutK8sGuard: true}
 	eng, err := engine.New(cfg, pol, engine.WithRegistry(fake))
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)

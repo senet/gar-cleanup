@@ -2,6 +2,7 @@ package audit_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -57,8 +58,8 @@ func TestBigQueryWriter_Write(t *testing.T) {
 		Reason:     "untagged",
 		DryRun:     false,
 	})
-	if err != nil {
-		t.Errorf("BigQueryWriter.Write() returned error: %v", err)
+	if !errors.Is(err, audit.ErrNotImplemented) {
+		t.Errorf("BigQueryWriter.Write() returned %v, want ErrNotImplemented", err)
 	}
 }
 

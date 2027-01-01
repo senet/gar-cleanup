@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/senet/gar-cleanup/internal/engine"
+	"github.com/senet/gar-cleanup/internal/k8s"
 	"github.com/senet/gar-cleanup/internal/policy"
 	"github.com/senet/gar-cleanup/internal/registry"
 )
@@ -23,7 +24,7 @@ func daysOld(n int) time.Time { return time.Now().Add(-time.Duration(n) * day) }
 func runLive(t *testing.T, pol *policy.Policy, fake *registry.FakeClient, opts ...engine.Option) ([]string, error) {
 	t.Helper()
 	fake.Repos = []string{"repo"}
-	cfg := engine.Config{Project: "proj", Location: "us-central1"}
+	cfg := engine.Config{Project: "proj", Location: "us-central1", WithoutK8sGuard: true}
 	eng, err := engine.New(cfg, mustPolicy(t, pol), append(opts, engine.WithRegistry(fake))...)
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -187,4 +188,68 @@ func TestRules_SameImagesChosenWhateverTheListingOrder(t *testing.T) {
 		}
 		assertDeleted(t, deleted, "b")
 	}
+}
+
+func TestRules_LiveRunNeedsK8sGuardOrConsent(t *testing.T) {
+	pol := mustPolicy(t, &policy.Policy{MaxAge: "30d"})
+	guard := &fakeGuard{}
+	for _, tc := range []struct {
+		name string
+		cfg  engine.Config
+		opts []engine.Option
+		want error
+	}{
+		{name: "live", want: engine.ErrNoK8sGuard},
+		{name: "live with a guard that does nothing", opts: []engine.Option{engine.WithGuard(k8s.NoopGuard{})}, want: engine.ErrNoK8sGuard},
+		{name: "live with consent", cfg: engine.Config{WithoutK8sGuard: true}},
+		{name: "live with a guard", opts: []engine.Option{engine.WithGuard(guard)}},
+		{name: "dry run", cfg: engine.Config{DryRun: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := engine.New(tc.cfg, pol, append(tc.opts, engine.WithRegistry(images()))...); !errors.Is(err, tc.want) {
+				t.Errorf("got error %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRules_UntaggedImagesThatAreNotLeftovers(t *testing.T) {
+	deleted, err := runLive(t, &policy.Policy{DeleteUntagged: true}, images(
+		registry.Image{Digest: "leftover", PushedAt: daysOld(2)},
+		registry.Image{Digest: "signature", PushedAt: daysOld(90), Attached: true},
+		registry.Image{Digest: "build-in-progress", PushedAt: time.Now().Add(-time.Hour)},
+		registry.Image{Digest: "undated"},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDeleted(t, deleted, "leftover")
+}
+
+func TestRules_SameDigestUnderTwoNames(t *testing.T) {
+	// "a" keeps its index and so its part. "b" has only an old copy of the part.
+	deleted, err := runLive(t, &policy.Policy{KeepCount: 1, DeleteUntagged: true}, images(
+		registry.Image{Repository: "a", Digest: "index", Tags: []string{"v1"}, PushedAt: daysOld(90), Children: []string{"part"}},
+		registry.Image{Repository: "a", Digest: "part", PushedAt: daysOld(90)},
+		registry.Image{Repository: "b", Digest: "part", PushedAt: daysOld(90)},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDeleted(t, deleted, "part")
+}
+
+func TestRules_StopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	fake := images(registry.Image{Digest: "old", PushedAt: daysOld(90)})
+	fake.Repos = []string{"repo"}
+	eng, err := engine.New(engine.Config{WithoutK8sGuard: true}, mustPolicy(t, &policy.Policy{DeleteUntagged: true}), engine.WithRegistry(fake))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v, want context.Canceled", err)
+	}
+	assertDeleted(t, fake.Deleted)
 }

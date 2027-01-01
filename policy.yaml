@@ -16,6 +16,6 @@ protect_tags:
   - "^stable$"
   - "^production$"
 
-# Untagged digests (replaced tags, failed pushes) are deleted immediately, except
-# the per-platform images of a multi-arch image that is kept.
+# Untagged images (replaced tags, failed pushes) are deleted once they are a day
+# old. Parts of a multi-arch image that is kept, and signatures, stay.
 delete_untagged: true

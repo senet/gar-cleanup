@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/spf13/cobra"
 	"github.com/senet/gar-cleanup/internal/engine"
 	"github.com/senet/gar-cleanup/internal/policy"
+	"github.com/spf13/cobra"
 )
 
 var (
@@ -17,15 +20,22 @@ var (
 )
 
 func main() {
-	if err := newRootCmd().Execute(); err != nil {
+	// Cloud Run sends SIGTERM when a job runs out of time.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := newRootCmd().ExecuteContext(ctx); err != nil {
 		os.Exit(1)
 	}
 }
 
-func newRootCmd() *cobra.Command {
+// newRootCmd builds the command tree. Tests pass engine options to replace the
+// connection to Google Cloud.
+func newRootCmd(opts ...engine.Option) *cobra.Command {
 	var (
 		policyFile string
 		live       bool
+		noK8sGuard bool
 		project    string
 		location   string
 	)
@@ -50,23 +60,28 @@ set dry_run: false in the policy.`,
 			}
 
 			cfg := engine.Config{
-				Project:    project,
-				Location:   location,
-				DryRun:     !live,
-				PolicyFile: policyFile,
+				Project:         project,
+				Location:        location,
+				DryRun:          !live,
+				PolicyFile:      policyFile,
+				WithoutK8sGuard: noK8sGuard,
 			}
 
-			eng, err := engine.New(cfg, pol)
+			eng, err := engine.New(cfg, pol, opts...)
+			if errors.Is(err, engine.ErrNoK8sGuard) {
+				return fmt.Errorf("%w; check the dry run first, then pass --no-k8s-guard to delete without this protection", err)
+			}
 			if err != nil {
 				return fmt.Errorf("creating engine: %w", err)
 			}
 
-			return eng.Run(context.Background())
+			return eng.Run(cmd.Context())
 		},
 	}
 
 	run.Flags().StringVar(&policyFile, "policy", "policy.yaml", "Path to YAML policy file")
 	run.Flags().BoolVar(&live, "live", false, "Execute live deletions; the policy must also set dry_run: false")
+	run.Flags().BoolVar(&noK8sGuard, "no-k8s-guard", false, "Allow --live although gar-cleanup can't see which images Kubernetes workloads use")
 	run.Flags().StringVar(&project, "project", os.Getenv("GOOGLE_CLOUD_PROJECT"), "GCP project ID")
 	run.Flags().StringVar(&location, "location", "us-central1", "GAR location")
 
