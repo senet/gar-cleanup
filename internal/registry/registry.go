@@ -30,6 +30,15 @@ type Image struct {
 	SizeBytes int64
 }
 
+// Package returns the image's name within its repository, such as my-image or
+// team/my-image. If Name doesn't say, it returns the full path.
+func (img Image) Package() string {
+	if _, image, _, err := parseName(img.Name); err == nil {
+		return image
+	}
+	return img.Repository
+}
+
 // Client is the interface for interacting with a container registry.
 type Client interface {
 	// ListRepositories returns all repository paths under the given parent.

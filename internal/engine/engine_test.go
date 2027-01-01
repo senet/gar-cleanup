@@ -8,6 +8,7 @@ import (
 
 	"github.com/senet/gar-cleanup/internal/audit"
 	"github.com/senet/gar-cleanup/internal/engine"
+	"github.com/senet/gar-cleanup/internal/k8s"
 	"github.com/senet/gar-cleanup/internal/policy"
 	"github.com/senet/gar-cleanup/internal/registry"
 )
@@ -568,15 +569,19 @@ type fakeGuard struct {
 	digests map[string]bool
 }
 
-func (f *fakeGuard) ProtectedDigests(_ context.Context) (map[string]bool, error) {
-	return f.digests, nil
+func (f *fakeGuard) InUse(_ context.Context) (*k8s.Images, error) {
+	images := &k8s.Images{}
+	for digest := range f.digests {
+		images.Add("image@"+digest, "a workload")
+	}
+	return images, nil
 }
 
 type errGuard struct {
 	err error
 }
 
-func (g *errGuard) ProtectedDigests(_ context.Context) (map[string]bool, error) {
+func (g *errGuard) InUse(_ context.Context) (*k8s.Images, error) {
 	return nil, g.err
 }
 
