@@ -41,18 +41,37 @@ Planned:
 
 - **BigQuery audit trail:** record every deletion
 
+## Install
+
+On Linux or macOS, this downloads the release, verifies its checksum and installs the binary in `/usr/local/bin`. On a Mac without `sha256sum`, use `shasum -a 256` instead.
+
+```bash
+VERSION=v0.2.0
+FILE=gar-cleanup_$(uname -s | tr A-Z a-z)_$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/').tar.gz
+URL=https://github.com/senet/gar-cleanup/releases/download/$VERSION
+
+curl -fsSLO "$URL/$FILE" && curl -fsSLO "$URL/checksums.txt" &&
+  grep " $FILE\$" checksums.txt | sha256sum -c - &&
+  tar -xzf "$FILE" gar-cleanup &&
+  sudo install gar-cleanup /usr/local/bin/
+
+gar-cleanup version
+```
+
+For Windows, get the zip file from the [releases page](https://github.com/senet/gar-cleanup/releases). To build from source, run `make build`, which writes `bin/gar-cleanup`.
+
 ## Quick Start
 
 ```bash
-# Build
-make build
+# Get the sample policy
+curl -fsSLO https://raw.githubusercontent.com/senet/gar-cleanup/v0.2.0/policy.yaml
 
 # Sign in with an account that can read the repositories
 gcloud auth application-default login
 
 # Dry-run: logs what it would delete, and deletes nothing.
 # Repeat --k8s-context for every cluster that uses these images.
-./bin/gar-cleanup run \
+gar-cleanup run \
   --project my-gcp-project \
   --location us-central1 \
   --policy policy.yaml \

@@ -43,6 +43,12 @@ All PRs require:
 Policy changes (`policy.yaml`) are code changes — they must go through a PR,
 be reviewed, and are applied on the next scheduled run.
 
+## Releases
+
+Pushing a `v*` tag publishes a release. Before that, merge a PR that adds its
+notes as `.github/release-notes/<tag>.md` and updates the version in the
+README's install steps. Without the notes, the release fails.
+
 ## Branch Protection
 
 The `main` branch is protected:
