@@ -21,7 +21,18 @@ type Config struct {
 	Location   string
 	DryRun     bool
 	PolicyFile string
+	// WithoutK8sGuard allows a live run that can't tell which images Kubernetes
+	// workloads use.
+	WithoutK8sGuard bool
 }
+
+// ErrNoK8sGuard is returned for a live run without a Kubernetes guard, unless
+// Config.WithoutK8sGuard allows it.
+var ErrNoK8sGuard = errors.New("no Kubernetes guard is configured, so images that running workloads use could be deleted")
+
+// untaggedGrace is how long an untagged image is left alone. Multi-arch builds
+// push their per-platform images first, and the image that points to them later.
+const untaggedGrace = 24 * time.Hour
 
 // Engine orchestrates the cleanup run: inventory → policy evaluation →
 // K8s guard → delete/audit.
@@ -45,12 +56,18 @@ func New(cfg Config, pol *policy.Policy, opts ...Option) (*Engine, error) {
 	e := &Engine{
 		cfg:     cfg,
 		policy:  pol,
-		guard:   k8s.NoopGuard{},
 		auditor: audit.LogWriter{},
 	}
 
 	for _, o := range opts {
 		o(e)
+	}
+
+	if _, noop := e.guard.(k8s.NoopGuard); noop {
+		e.guard = nil
+	}
+	if e.guard == nil && !cfg.DryRun && !cfg.WithoutK8sGuard {
+		return nil, ErrNoK8sGuard
 	}
 
 	if e.registry == nil {
@@ -96,11 +113,16 @@ func (e *Engine) Run(ctx context.Context) error {
 	)
 
 	// Phase 1: build K8s protected set.
-	protected, err := e.guard.ProtectedDigests(ctx)
-	if err != nil {
-		return fmt.Errorf("building K8s protected set: %w", err)
+	var protected map[string]bool
+	if e.guard == nil {
+		slog.WarnContext(ctx, "no Kubernetes guard: images that running workloads use are not protected")
+	} else {
+		var err error
+		if protected, err = e.guard.ProtectedDigests(ctx); err != nil {
+			return fmt.Errorf("building K8s protected set: %w", err)
+		}
+		slog.InfoContext(ctx, "K8s protected digests", "count", len(protected))
 	}
-	slog.InfoContext(ctx, "K8s protected digests", "count", len(protected))
 
 	// Phase 2: list repositories.
 	parent := fmt.Sprintf("projects/%s/locations/%s", e.cfg.Project, e.cfg.Location)
@@ -122,6 +144,9 @@ func (e *Engine) Run(ctx context.Context) error {
 		totalDeleted += deleted
 		totalProtected += prot
 		totalSkipped += skipped
+		if ctx.Err() != nil {
+			break // stopped or out of time: the error is already in failures
+		}
 	}
 
 	slog.InfoContext(ctx, "cleanup run complete",
@@ -146,12 +171,16 @@ func (e *Engine) processRepo(ctx context.Context, repo string, protected map[str
 	}
 
 	var failures []error
-	needed := make(map[string]bool) // children of the images that stay
+	needed := make(map[string]bool) // children of the images that stay, by key
 
 	for _, d := range e.plan(images, protected) {
 		img := d.image
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, fmt.Errorf("%s: stopped before the end: %w", repo, err))
+			break
+		}
 
-		if d.action == actionDelete && !needed[img.Digest] {
+		if d.action == actionDelete && !needed[key(img, img.Digest)] {
 			err := e.deleteImage(ctx, repo, img, d.reason)
 			if err == nil {
 				deleted++
@@ -164,7 +193,7 @@ func (e *Engine) processRepo(ctx context.Context, repo string, protected map[str
 		// The image stays, so everything it points to must stay too. plan puts
 		// parents first, so none of its children has been deleted yet.
 		for _, child := range img.Children {
-			needed[child] = true
+			needed[key(img, child)] = true
 		}
 		if d.action != actionK8sProtect {
 			retained++
@@ -208,6 +237,12 @@ type decision struct {
 	action imageAction
 }
 
+// key identifies a digest within img's own image name. The same digest can
+// exist under several names, and each copy is deleted on its own.
+func key(img registry.Image, digest string) string {
+	return img.Repository + "@" + digest
+}
+
 // plan evaluates every image and returns the decisions with each multi-arch
 // image ahead of its children.
 func (e *Engine) plan(images []registry.Image, protected map[string]bool) []decision {
@@ -217,7 +252,7 @@ func (e *Engine) plan(images []registry.Image, protected map[string]bool) []deci
 	isChild := make(map[string]bool)
 	for _, img := range images {
 		for _, child := range img.Children {
-			isChild[child] = true
+			isChild[key(img, child)] = true
 		}
 	}
 
@@ -235,7 +270,7 @@ func (e *Engine) plan(images []registry.Image, protected map[string]bool) []deci
 	for _, img := range images {
 		tagged := len(img.Tags) > 0
 		withinKeep := false
-		if tagged || !isChild[img.Digest] {
+		if tagged || !isChild[key(img, img.Digest)] {
 			group := slots{img.Repository, tagged}
 			withinKeep = used[group] < e.policy.KeepCount
 			used[group]++
@@ -258,9 +293,16 @@ func (e *Engine) evaluateImage(img registry.Image, withinKeep bool, cutoff time.
 		}
 	}
 
-	// Untagged images are deleted immediately if policy says so.
-	if len(img.Tags) == 0 && e.policy.DeleteUntagged {
-		return "untagged", actionDelete
+	if len(img.Tags) == 0 {
+		if img.Attached {
+			return "attached_artifact", actionRetain
+		}
+		if img.PushedAt.IsZero() || time.Since(img.PushedAt) < untaggedGrace {
+			return "recent_untagged", actionRetain
+		}
+		if e.policy.DeleteUntagged {
+			return "untagged", actionDelete
+		}
 	}
 
 	// Any semver-protected tag means retain.
@@ -284,15 +326,7 @@ func (e *Engine) evaluateImage(img registry.Image, withinKeep bool, cutoff time.
 }
 
 func (e *Engine) deleteImage(ctx context.Context, repo string, img registry.Image, reason string) error {
-	// Untag first.
-	for _, tag := range img.Tags {
-		if err := e.registry.UntagImage(ctx, repo, img.Digest, tag, e.cfg.DryRun); err != nil {
-			return fmt.Errorf("untagging %s: %w", tag, err)
-		}
-	}
-
-	// Then delete digest.
-	if err := e.registry.DeleteImage(ctx, repo, img.Digest, e.cfg.DryRun); err != nil {
+	if err := e.registry.DeleteImage(ctx, img, e.cfg.DryRun); err != nil {
 		return fmt.Errorf("deleting digest %s: %w", img.Digest, err)
 	}
 
@@ -329,7 +363,8 @@ func parentsFirst(decisions []decision) []decision {
 	parents := make(map[string][]int)
 	for i, d := range decisions {
 		for _, child := range d.image.Children {
-			parents[child] = append(parents[child], i)
+			k := key(d.image, child)
+			parents[k] = append(parents[k], i)
 		}
 	}
 
@@ -341,7 +376,7 @@ func parentsFirst(decisions []decision) []decision {
 			return
 		}
 		visited[i] = true
-		for _, parent := range parents[decisions[i].image.Digest] {
+		for _, parent := range parents[key(decisions[i].image, decisions[i].image.Digest)] {
 			visit(parent)
 		}
 		ordered = append(ordered, decisions[i])

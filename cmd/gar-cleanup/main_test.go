@@ -4,8 +4,15 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/senet/gar-cleanup/internal/engine"
+	"github.com/senet/gar-cleanup/internal/registry"
+	"github.com/senet/gar-cleanup/internal/registry/gartest"
+	artifactregistry "google.golang.org/api/artifactregistry/v1"
 )
 
 func TestVersionCommand(t *testing.T) {
@@ -56,27 +63,80 @@ func TestRunCommand_InvalidPolicyFile(t *testing.T) {
 	}
 }
 
-func TestRunCommand_ValidPolicyFile(t *testing.T) {
-	content := `
-keep: 5
-max_age: 30d
-protect_tags:
-  - "^v\\d+\\.\\d+\\.\\d+$"
-delete_untagged: true
-dry_run: true
-`
-	dir := t.TempDir()
-	path := filepath.Join(dir, "policy.yaml")
-	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
-		t.Fatal(err)
+// fakeRegistry holds an app with an old and a new multi-arch image, a release,
+// a leftover, and a signature.
+func fakeRegistry(t *testing.T) *gartest.Server {
+	t.Helper()
+	srv := gartest.New(t)
+	srv.PageSize = 3
+	srv.PollsUntilDone = 1
+	srv.Repositories = []*artifactregistry.Repository{
+		{Name: "projects/p/locations/us/repositories/docker", Format: "DOCKER", Mode: "STANDARD_REPOSITORY"},
+		{Name: "projects/p/locations/us/repositories/maven", Format: "MAVEN", Mode: "STANDARD_REPOSITORY"},
 	}
+	add := func(digest string, age int, parts []string, tags ...string) *artifactregistry.DockerImage {
+		img := &artifactregistry.DockerImage{
+			Name:       "projects/p/locations/us/repositories/docker/dockerImages/team/app@" + digest,
+			Uri:        "us-docker.pkg.dev/p/docker/team/app@" + digest,
+			MediaType:  "application/vnd.oci.image.manifest.v1+json",
+			UploadTime: time.Now().AddDate(0, 0, -age).Format(time.RFC3339Nano),
+			Tags:       tags,
+		}
+		for _, part := range parts {
+			img.MediaType = "application/vnd.oci.image.index.v1+json"
+			img.ImageManifests = append(img.ImageManifests, &artifactregistry.ImageManifest{Digest: part})
+		}
+		srv.Images = append(srv.Images, img)
+		return img
+	}
+	add("new-amd64", 40, nil)
+	add("new-index", 40, []string{"new-amd64"}, "main")
+	add("old-amd64", 60, nil)
+	add("old-index", 60, []string{"old-amd64"}, "build-7")
+	add("release", 400, nil, "v1.2.3")
+	add("leftover", 60, nil)
+	add("signature", 400, nil).ArtifactType = "application/vnd.dev.cosign.artifact.sig.v1+json"
+	return srv
+}
 
-	cmd := newRootCmd()
-	cmd.SetArgs([]string{"run", "--project", "test-project", "--policy", path})
+func TestRunCommand_AgainstRegistry(t *testing.T) {
+	everything := []string{"leftover", "new-amd64", "new-index", "old-amd64", "old-index", "release", "signature"}
+	kept := []string{"new-amd64", "new-index", "release", "signature"}
 
-	// This will succeed because GARClient stubs return nil repos.
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("run command failed: %v", err)
+	for _, tc := range []struct {
+		name   string
+		dryRun string
+		args   []string
+		left   []string
+		err    string
+	}{
+		{name: "default", dryRun: "false", left: everything},
+		{name: "live, but the policy is a dry run", dryRun: "true", args: []string{"--live", "--no-k8s-guard"}, left: everything},
+		{name: "live without the guard", dryRun: "false", args: []string{"--live"}, left: everything, err: "--no-k8s-guard"},
+		{name: "live", dryRun: "false", args: []string{"--live", "--no-k8s-guard"}, left: kept},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "policy.yaml")
+			content := "keep: 1\nmax_age: 30d\nprotect_tags: [\"^v[0-9]\"]\ndelete_untagged: true\ndry_run: " + tc.dryRun + "\n"
+			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			srv := fakeRegistry(t)
+			client, err := registry.NewGARClient("p", "us", srv.Options()...)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := newRootCmd(engine.WithRegistry(client))
+			cmd.SetArgs(append([]string{"run", "--project", "p", "--location", "us", "--policy", path}, tc.args...))
+			err = cmd.Execute()
+			if (err == nil) != (tc.err == "") || (err != nil && !strings.Contains(err.Error(), tc.err)) {
+				t.Errorf("got error %v, want %q", err, tc.err)
+			}
+			if got := srv.Digests(); !slices.Equal(got, tc.left) {
+				t.Errorf("left in the registry: %v, want %v", got, tc.left)
+			}
+		})
 	}
 }
 

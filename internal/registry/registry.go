@@ -8,6 +8,9 @@ import (
 
 // Image represents a registry image with its tags and digest.
 type Image struct {
+	// Name is the registry's own identifier for the image, which the client
+	// uses to delete it.
+	Name string
 	// Repository is the full repository path, e.g.
 	// us-central1-docker.pkg.dev/my-project/my-repo/my-image
 	Repository string
@@ -16,6 +19,9 @@ type Image struct {
 	// Children are the digests this image points to: the per-platform images of
 	// a multi-arch image. They usually have no tags of their own.
 	Children []string
+	// Attached is true for signatures, SBOMs and similar artifacts that refer to
+	// another image. They usually have no tags, but aren't leftovers.
+	Attached bool
 	// Tags associated with this digest.
 	Tags []string
 	// PushedAt is the time the image was pushed.
@@ -32,9 +38,9 @@ type Client interface {
 	// for every multi-arch image, or return an error if it can't, because the
 	// engine would otherwise delete the per-platform images as untagged.
 	ListImages(ctx context.Context, repository string) ([]Image, error)
-	// DeleteImage removes a specific image digest from the registry.
+	// DeleteImage removes an image and its tags from the registry, in one step so
+	// that a failure leaves both in place. It must fail if the image's tags have
+	// changed since it was listed, because the policy judged the old ones.
 	// If dryRun is true, the deletion is logged but not executed.
-	DeleteImage(ctx context.Context, repository, digest string, dryRun bool) error
-	// UntagImage removes a tag without deleting the underlying digest.
-	UntagImage(ctx context.Context, repository, digest, tag string, dryRun bool) error
+	DeleteImage(ctx context.Context, img Image, dryRun bool) error
 }

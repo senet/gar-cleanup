@@ -2,6 +2,7 @@ package k8s_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/senet/gar-cleanup/internal/k8s"
@@ -22,27 +23,11 @@ func TestNoopGuard_ImplementsGuardInterface(t *testing.T) {
 	var _ k8s.Guard = k8s.NoopGuard{}
 }
 
-func TestClusterGuard_ProtectedDigests_Stub(t *testing.T) {
-	g := &k8s.ClusterGuard{
-		Kubeconfigs: []string{"/path/to/kubeconfig"},
-	}
-	digests, err := g.ProtectedDigests(context.Background())
-	if err != nil {
-		t.Fatalf("ClusterGuard.ProtectedDigests() returned error: %v", err)
-	}
-	if len(digests) != 0 {
-		t.Errorf("stub should return empty map, got %v", digests)
-	}
-}
-
-func TestClusterGuard_EmptyKubeconfigs(t *testing.T) {
-	g := &k8s.ClusterGuard{}
-	digests, err := g.ProtectedDigests(context.Background())
-	if err != nil {
-		t.Fatalf("ClusterGuard.ProtectedDigests() returned error: %v", err)
-	}
-	if digests == nil {
-		t.Error("expected non-nil map")
+func TestClusterGuard_FailsUntilImplemented(t *testing.T) {
+	// An empty set without an error would look like "no image is in use".
+	g := &k8s.ClusterGuard{Kubeconfigs: []string{"/path/to/kubeconfig"}}
+	if _, err := g.ProtectedDigests(context.Background()); !errors.Is(err, k8s.ErrNotImplemented) {
+		t.Errorf("got error %v, want ErrNotImplemented", err)
 	}
 }
 

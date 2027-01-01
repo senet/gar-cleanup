@@ -4,6 +4,7 @@ package audit
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 )
@@ -52,6 +53,9 @@ func (LogWriter) Close() error { return nil }
 // Compile-time interface check.
 var _ Writer = LogWriter{}
 
+// ErrNotImplemented is returned by BigQueryWriter until it can write rows.
+var ErrNotImplemented = errors.New("the BigQuery audit writer is not implemented yet")
+
 // BigQueryWriter streams events to a BigQuery table.
 // Table schema mirrors the Event struct fields.
 //
@@ -64,13 +68,7 @@ type BigQueryWriter struct {
 
 func (b *BigQueryWriter) Write(ctx context.Context, e Event) error {
 	// TODO(phase4): stream insert via bigquery.Client.
-	slog.InfoContext(ctx, "[bigquery stub] would write audit event",
-		"project", b.ProjectID,
-		"dataset", b.DatasetID,
-		"table", b.TableID,
-		"digest", e.Digest,
-	)
-	return nil
+	return ErrNotImplemented
 }
 
 func (b *BigQueryWriter) Close() error { return nil }

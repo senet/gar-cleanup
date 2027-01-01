@@ -3,7 +3,7 @@
 > **Policy-driven cleanup of stale container images in Google Artifact Registry.**
 
 > [!WARNING]
-> **Preview: this version does not list or delete any images.** The policy engine and CLI work, but the Artifact Registry client, the Kubernetes guard and the BigQuery audit writer are stubs. Every run, including `--live`, finds 0 repositories and exits successfully. See [Status](#status).
+> **Preview: a live run deletes images for good, and nothing protects the ones your workloads use yet.** The Kubernetes guard isn't built, so a live run refuses to start unless you pass `--no-k8s-guard`. The Artifact Registry client is tested against a stand-in server, not against a live registry. Read the dry run before you delete anything. See [Status](#status).
 
 `gar-cleanup` is a Go command-line tool that is being built to run as a scheduled **Cloud Run Job**: you define retention rules in YAML, and it applies them to your **Google Artifact Registry (GAR)** repositories.
 
@@ -17,11 +17,11 @@
 | Part | State |
 |------|-------|
 | CLI and YAML policy loading | Working |
-| Rule evaluation | Works against an in-memory registry |
+| Rule evaluation | Working |
 | Audit events as structured logs | Working |
-| Artifact Registry client (list, untag, delete) | Stub: returns no repositories and makes no API calls |
-| Kubernetes guard (keep images that workloads use) | Stub: protects nothing |
-| BigQuery audit trail | Stub: logs a line, writes no rows |
+| Artifact Registry client (list and delete) | Working against a stand-in server; not yet tried on a live registry |
+| Kubernetes guard (keep images that workloads use) | Not built: a live run needs `--no-k8s-guard` |
+| BigQuery audit trail | Not built: audit events go to the log only |
 | Terraform | Draft: no container image is published for the Cloud Run Job |
 
 The delivery plan is in [ARCHITECTURE.md](ARCHITECTURE.md#five-phase-delivery-plan).
@@ -33,11 +33,11 @@ If you need age-based or keep-most-recent cleanup today, use Artifact Registry's
 - **Policy-as-code:** retention rules in `policy.yaml`, reviewed via pull request
 - **Dry-run by default:** a live run needs both `--live` and `dry_run: false` in the policy
 - **Multi-arch aware:** the per-platform images of a multi-arch image stay for as long as it does
+- **Careful deletions:** an image is checked again just before it is deleted, and skipped with an error if its tags have changed
 - **Tag protection:** tags that match your `protect_tags` patterns are kept; the sample policy covers `v1.2.3`, `stable` and `production`
 
 Planned:
 
-- **Artifact Registry client:** list, untag and delete real images
 - **Kubernetes guard:** keep images that Pods and ReplicaSets use
 - **BigQuery audit trail:** record every deletion
 
@@ -47,14 +47,19 @@ Planned:
 # Build
 make build
 
-# Dry-run (reads policy.yaml; finds 0 repositories until the client is built)
+# Sign in with an account that can read the repositories
+gcloud auth application-default login
+
+# Dry-run: logs what it would delete, and deletes nothing
 ./bin/gar-cleanup run \
   --project my-gcp-project \
   --location us-central1 \
   --policy policy.yaml
 ```
 
-A live run needs both `--live` and `dry_run: false` in the policy. It deletes nothing in this version.
+To delete for real, check the dry run's log first. Then set `dry_run: false` in the policy, and add `--live --no-k8s-guard` to the command.
+
+`gar-cleanup` covers the standard Docker repositories in one location. It skips virtual and remote repositories and other formats. Deleting needs the Artifact Registry Repository Administrator role (`roles/artifactregistry.repoAdmin`).
 
 ## Policy File
 
@@ -71,13 +76,14 @@ protect_tags:          # these tags are NEVER deleted
   - "^stable$"
   - "^production$"
 
-delete_untagged: true  # delete digests with no tags immediately
+delete_untagged: true  # delete images with no tags once they are a day old
 ```
 
 How the rules work together:
 
 - `keep` counts tagged images for each image name, such as `my-repo/api`. With `delete_untagged: false`, the 10 newest untagged images are kept as well.
 - The per-platform images of a multi-arch image follow it: they are kept while it is kept, even if they have no tags.
+- Untagged images less than a day old are kept, because they may belong to a build that is still being pushed. Signatures, SBOMs and other artifacts attached to an image are kept too, even after that image is gone.
 - If a deletion fails, the run carries on with the other images, then exits with an error.
 - Unknown keys, a negative `keep` and a `max_age` that isn't a positive duration are errors, so a typo can't switch off a rule. If `dry_run` is left out, it is `true`.
 
@@ -100,7 +106,7 @@ make cover
 
 ## Deployment
 
-The Terraform in `terraform/` is a draft. Before you apply it, build and push your own container image and set `image`, because the default is a placeholder and this repository has no Dockerfile yet. The job deletes nothing until the Artifact Registry client is built.
+The Terraform in `terraform/` is a draft. Before you apply it, build and push your own container image and set `image`, because the default is a placeholder and this repository has no Dockerfile yet. The job only does dry runs, because its arguments leave out `--live`. Keep it that way until the Kubernetes guard is built, unless no cluster uses the repositories.
 
 ```bash
 cd terraform
@@ -130,7 +136,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for full design documentation.
 | `--policy` | `policy.yaml` | Path to YAML policy file |
 | `--project` | `$GOOGLE_CLOUD_PROJECT` | GCP project ID |
 | `--location` | `us-central1` | GAR location |
-| `--live` | `false` | Allow deletions, if the policy also sets `dry_run: false` (deletes nothing in this version) |
+| `--live` | `false` | Allow deletions, if the policy also sets `dry_run: false` |
+| `--no-k8s-guard` | `false` | Allow `--live` although gar-cleanup can't see which images Kubernetes workloads use |
 
 ## Architecture
 

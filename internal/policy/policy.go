@@ -23,7 +23,7 @@ type Policy struct {
 	MaxAge string `yaml:"max_age"`
 	// ProtectTags is a list of regex patterns; matching tags are never deleted.
 	ProtectTags []string `yaml:"protect_tags"`
-	// DeleteUntagged removes digests with no tags immediately when true.
+	// DeleteUntagged removes images with no tags once they are a day old.
 	DeleteUntagged bool `yaml:"delete_untagged"`
 	// DryRun forces dry-run mode regardless of CLI flag (policy-level override).
 	// It is true unless the policy file sets it to false.
